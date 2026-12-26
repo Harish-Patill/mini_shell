@@ -16,9 +16,9 @@ The screen is cleared on startup, and the prompt appears as `mini_shell$:`
 
 ## Usage
 
-### Command types
+<!-- ### Command types -->
 
-**Built-in commands** are handled inside the shell itself:
+#### Built-in commands :
 
 ```bash
 fg  
@@ -30,7 +30,7 @@ cd /tmp
 echo hello world
 ```
 
-**External commands** are programs the shell runs with `fork` and `execvp`:
+#### External commands : 
 
 ```bash
 ls -l
@@ -39,7 +39,7 @@ ls | grep .c
 echo hello | wc
 ```
 
-**Invalid commands** are not in the shell's built-in or external command list, so the shell prints an error:
+#### Invalid commands :
 
 ```bash
 foo
