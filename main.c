@@ -3,7 +3,8 @@
 // builtin commands
 char *builtins[] = {"echo", "printf", "read", "cd", "pwd", "pushd", "popd", "dirs", "let", "eval",
 					"set", "unset", "export", "declare", "typeset", "readonly", "getopts", "source",
-					"exit", "exec", "shopt", "caller", "true", "type", "hash", "bind", "help", NULL};
+					"exit", "exec", "shopt", "caller", "true", "type", "hash", "bind", "help",
+					"jobs", "fg", "bg", NULL};
 
 
 // external commands
@@ -24,26 +25,107 @@ char *external[] = {"bash","bunzip2","busybox","bzcat","bzcmp","bzdiff","bzegrep
 
 
 // global variables
-char *args[MAX_ARGS];                   // Maximum arguments
+char user_name[50] = "mini_shell$";     // user name string
+char *args[MAX_ARGS];                   // maximum user passable args
 int arg_count;                          // arguments count
 int last_status = 0;                    // exit status of previous command ($?)
 char expanded[64][100];                 // expanded version of each token
+job_t *job_list = NULL;                 // stopped jobs, head is the most recently stopped
+pid_t fg_pid = 0;                       // pid of the foreground child, 0 if none
 
 
-// checking what kind of command
+// ---------------- signals ----------------
+
+static void write_prompt_newline(void) {
+    write(STDOUT_FILENO, "\n", 1);
+    write(STDOUT_FILENO, user_name, strlen(user_name));
+    write(STDOUT_FILENO, ": ", 2);
+}
+
+void signal_handler(int signum) {
+    if(signum == SIGINT){
+        // no command running: just reprint the prompt on a new line
+        // command running: the child gets SIGINT too (same process group) and terminates, the parent ignores it
+        if(fg_pid == 0){
+            write_prompt_newline();
+        }
+    }
+    else if(signum == SIGTSTP){
+        // no command running: just reprint the prompt on a new line
+        // command running: the child stops itself, and execute_external/wait_foreground adds it to the job list after waitpid reports the stop
+        if(fg_pid == 0){
+            write_prompt_newline();
+        }
+    }
+}
+
+void setup_signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;           // so fgets() and waitpid() restart after a signal
+
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTSTP, &sa, NULL);
+}
+
+
+// ---------------- job list ----------------
+
+// head holds the recently stopped job as insert at first is implemented
+void insert_at_first(pid_t pid, const char *cmd) {
+    job_t *node = malloc(sizeof(job_t));
+    if(node==NULL){
+        perror("malloc");
+        return;
+    }
+    node->pid = pid;
+    strncpy(node->cmd, cmd, MAX_INPUT-1);
+    node->cmd[MAX_INPUT-1] = '\0';
+    node->link = job_list;
+    job_list = node;
+}
+
+// remove and return the first job (the most recently stopped one), caller frees it
+job_t *remove_first(void) {
+    if(job_list==NULL)
+        return NULL;
+
+    job_t *node = job_list;
+    job_list = node->link;
+    return node;
+}
+
+// used on exit: wake every stopped job and hang it up so it doesn't stay stopped forever
+void kill_stopped_jobs(void) {
+    job_t *cur = job_list;
+    while(cur){
+        job_t *next = cur->link;
+        kill(cur->pid, SIGHUP);
+        kill(cur->pid, SIGCONT);
+        free(cur);
+        cur = next;
+    }
+    job_list = NULL;
+}
+
+
+// ---------------- command checking ----------------
+
 int is_command(char *command) {
     int i;
 
     // checking if its built in command
     for(i=0;builtins[i]!=NULL;i++){
         if(strcmp(command,builtins[i]) == 0){
-            return BUILT_IN; 
+            return BUILT_IN;
         }
     }
 
-    // checking if its  external command
-    for(i=0;external[i]!=NULL;i++) {
-        if(strcmp(command,external[i]) == 0) {
+    // checking if its external command
+    for(i=0;external[i]!=NULL;i++){
+        if(strcmp(command,external[i]) == 0){
             return EXTERNAL;
         }
     }
@@ -79,23 +161,66 @@ void expand_token(char *src, char *dst) {
     }
 }
 
-
-// tokanize the inputs
+// tokenize the input
 char *tokenize_input(char *input, char **args, int *arg_count) {
     char *token;
-    *arg_count = 0;  // Initialize argument count
+    *arg_count = 0;
     token = strtok(input, " ");
 
-    while (token != NULL && *arg_count < 63) {
+    while(token != NULL && *arg_count < 63){
         expand_token(token, expanded[*arg_count]);
         args[*arg_count] = expanded[*arg_count];
         (*arg_count)++;
         token = strtok(NULL, " ");
     }
-    args[*arg_count] = NULL;  // Null terminate the argument array
+    args[*arg_count] = NULL;
     return NULL;
 }
 
+
+// ---------------- helpers ----------------
+
+// joins args into one string, e.g. {"sleep","5"} -> "sleep 5"
+static void join_args(char **args, int arg_count, char *buf) {
+    buf[0] = '\0';
+    for(int i=0;i<arg_count;i++){
+        strcat(buf, args[i]);
+        if(i<arg_count-1)
+            strcat(buf, " ");
+    }
+}
+
+// waits for the foreground child and records the result in the job list if it was stopped
+static void wait_foreground(pid_t pid, const char *cmd) {
+    int st;
+    pid_t r;
+
+    fg_pid = pid;
+    do{
+        r = waitpid(pid, &st, WUNTRACED);
+    }while(r==-1 && errno==EINTR);
+    fg_pid = 0;
+
+    if(r==-1){
+        perror("waitpid");
+        return;
+    }
+
+    if(WIFSTOPPED(st)){
+        printf("\nStopped\t%s\n", cmd);
+        insert_at_first(pid, cmd);
+        last_status = 128 + WSTOPSIG(st);
+    }
+    else if(WIFEXITED(st)){
+        last_status = WEXITSTATUS(st);
+    }
+    else if(WIFSIGNALED(st)){
+        last_status = 128 + WTERMSIG(st);
+    }
+}
+
+
+// ---------------- external commands ----------------
 
 // n pipes
 int execute_pipe(char **args, int arg_count) {
@@ -188,6 +313,9 @@ int execute_pipe(char **args, int arg_count) {
                 dup2(fd[i][1],STDOUT_FILENO);
             }
 
+            // pipelines are not job controlled: ignore Ctrl+Z so nothing stops and the shell doesn't hang
+            signal(SIGTSTP, SIG_IGN);
+
             // close all original pipe descriptors
             for(int j=0;j<count;j++){
                 close(fd[j][0]);
@@ -220,7 +348,6 @@ int execute_pipe(char **args, int arg_count) {
     return status;
 }
 
-
 // external commands
 void execute_external(char **args, int arg_count) {
     int has_pipe = 0;
@@ -232,13 +359,16 @@ void execute_external(char **args, int arg_count) {
         }
     }
 
-    // type 1: pipes present
+    // pipes present
     if(has_pipe){
         last_status = execute_pipe(args,arg_count);
         return;
     }
 
-    // type 2: no pipe, child runs execvp
+    // no pipe, child runs execvp and can be stopped/killed by signals
+    char cmd[MAX_INPUT];
+    join_args(args, arg_count, cmd);
+
     pid_t pid = fork();
     if(pid==-1){
         perror("fork");
@@ -246,21 +376,21 @@ void execute_external(char **args, int arg_count) {
     }
 
     if(pid==0){
-        if(execvp(args[0],args)==-1){
-            perror("execvp");
-        }
+        // the child must react to Ctrl+C / Ctrl+Z by default
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTSTP, SIG_DFL);
+
+        execvp(args[0],args);
+        perror("execvp");
         _exit(127);
     }
 
-    // parent waits
-    int status;
-    waitpid(pid,&status,0);
-    if(WIFEXITED(status))
-        last_status = WEXITSTATUS(status);
+    wait_foreground(pid, cmd);
 }
 
 
-// built-in commands
+// ---------------- built-in commands ----------------
+
 void builtin_pwd(void) {
     char cwd[256];
     if(getcwd(cwd,sizeof(cwd))==NULL){
@@ -296,6 +426,57 @@ void builtin_echo(char **args, int arg_count) {
     last_status = 0;
 }
 
+
+// lists stopped jobs, the first one (most recently stopped) is marked with +
+void builtin_jobs(void) {
+    int i = 1;
+    for(job_t *cur=job_list;cur!=NULL;cur=cur->link,i++){
+        printf("[%d]%c  Stopped\t%s\n", i, cur==job_list ? '+' : '-', cur->cmd);
+    }
+    last_status = 0;
+}
+
+
+// resumes a job: foreground waits for it, background just continues it
+static void resume_job(int foreground) {
+    job_t *job = remove_first();
+    if(job==NULL){
+        printf("%s: no current job\n", foreground ? "fg" : "bg");
+        last_status = 1;
+        return;
+    }
+
+    if(foreground){
+        printf("%s\n", job->cmd);
+        kill(job->pid, SIGCONT);
+        wait_foreground(job->pid, job->cmd);
+    }
+    else{
+        printf("[bg] %s &\n", job->cmd);
+        kill(job->pid, SIGCONT);
+        last_status = 0;
+    }
+
+    free(job);
+}
+
+void builtin_fg(void) {
+    resume_job(1);
+}
+
+void builtin_bg(void) {
+    resume_job(0);
+}
+
+void builtin_exit(char **args, int arg_count) {
+    int code = last_status;
+    if(arg_count > 1)
+        code = atoi(args[1]);
+
+    kill_stopped_jobs();
+    exit(code);
+}
+
 void run_builtin(char **args, int arg_count) {
     if(strcmp(args[0],"pwd")==0)
         builtin_pwd();
@@ -303,39 +484,53 @@ void run_builtin(char **args, int arg_count) {
         builtin_cd(args);
     else if(strcmp(args[0],"echo")==0)
         builtin_echo(args,arg_count);
+    else if(strcmp(args[0],"jobs")==0)
+        builtin_jobs();
+    else if(strcmp(args[0],"fg")==0)
+        builtin_fg();
+    else if(strcmp(args[0],"bg")==0)
+        builtin_bg();
+    else if(strcmp(args[0],"exit")==0)
+        builtin_exit(args,arg_count);
     else
-        printf("%s: not implemented\n",args[0]);
+        printf("%s: Invalid command\n",args[0]);
 }
 
 
 int main() {
-    char user_name[50] = "mini_shell$";     // user_name for the shell
-    char input[MAX_INPUT];                         // input string to store inputs from the users
+    char input[MAX_INPUT];          // input string to store inputs from the users
     int has_pipe = 0;
     int command_type;
-    
-    system("clear");                        // to clear the terminal
+
+    system("clear");                // clears the terminal
+    setup_signals();
 
     while(1){
+        // reap finished background jobs so they don't stay as zombies
+        while(waitpid(-1, NULL, WNOHANG) > 0)
+            ;
+
         printf("%s: ",user_name);
-        
+        fflush(stdout);
+
         if(fgets(input, sizeof(input), stdin) == NULL){   // Ctrl+D
             printf("\n");
+            kill_stopped_jobs();
             break;
         }
 
-        // Remove trailing newline character
+        // remove trailing newline character
         input[strcspn(input, "\n")] = 0;
 
-        if(strncmp(input,"PS1=",4) == 0) {
-            strcpy(user_name, input+4); 
-            continue;                       // used continue, else the cmd not found would be printed below, cont will skip it!
+        if(strncmp(input,"PS1=",4) == 0){
+            strcpy(user_name, input+4);
+            continue;
         }
 
-        tokenize_input(input, args, &arg_count);        // Tokenize the input
-        if(arg_count==0) continue; // empty line
+        tokenize_input(input, args, &arg_count);
+        if(arg_count==0) continue;      // empty line
 
-        // check for a pipe first, so "echo hi | wc" goes to the pipe path
+        // check for a pipe first
         has_pipe = 0;
         for(int i=0;i<arg_count;i++){
             if(strcmp(args[i],"|")==0){
@@ -343,8 +538,8 @@ int main() {
                 break;
             }
         }
-        
-        command_type = is_command(args[0]);         // check the first word
+
+        command_type = is_command(args[0]);
 
         if(has_pipe || command_type == EXTERNAL){
             execute_external(args,arg_count);
@@ -355,7 +550,6 @@ int main() {
         else{
             printf("Command not found.\n");
         }
-
     }
     return 0;
 }
